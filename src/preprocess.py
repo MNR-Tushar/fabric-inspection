@@ -41,7 +41,8 @@ def preprocess(img, cfg):
     x0, x1 = fabric_columns(img, cfg["background_level"])
     part = denoise(img[:, x0:x1], cfg["median_ksize"])
     part = correct_illumination(part, cfg["background_sigma"])
-    part = apply_clahe(part, cfg["clahe_clip"], cfg["clahe_grid"])
+    if cfg.get("use_clahe", True):          # switch for the CLAHE on/off ablation
+        part = apply_clahe(part, cfg["clahe_clip"], cfg["clahe_grid"])
 
     out = np.full(img.shape, int(part.mean()), dtype=np.uint8)
     out[:, x0:x1] = part

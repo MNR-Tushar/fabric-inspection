@@ -12,11 +12,12 @@ import numpy as np
 import yaml
 
 from src.baseline import GaborBaseline
+from src.data import Resolver
 from src.metrics import auroc
 from src.preprocess import preprocess
 
 AITEX_NAME = re.compile(r"^\d+_(\d{3})_(\d{2})\.png$")
-METHODS = {"gabor": GaborBaseline}
+METHODS = ["gabor", "patchcore"]
 
 
 def read_split(split_dir, dataset, split):
@@ -57,20 +58,39 @@ def load_gray(path):
     return img
 
 
+def save_map_picture(img, amap, valid, stem, out_dir):
+    """Preprocessed image on top, anomaly map overlay below (scaled to this image)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    top = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    span = np.ptp(amap[valid]) + 1e-6
+    norm = np.clip((amap - amap[valid].min()) / span, 0, 1)
+    heat = cv2.applyColorMap((norm * 255).astype(np.uint8), cv2.COLORMAP_JET)
+    cv2.imwrite(str(out_dir / f"{stem}.png"), np.vstack([top, cv2.addWeighted(top, 0.4, heat, 0.6, 0)]))
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--method", default="gabor", choices=list(METHODS))
+    parser.add_argument("--method", default="gabor", choices=METHODS)
     parser.add_argument("--dataset", required=True, choices=["aitex", "mvtec"])
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--pre-config", default="configs/preprocess.yaml")
-    parser.add_argument("--config", default="configs/baseline.yaml")
+    parser.add_argument("--config", default=None,
+                        help="default: configs/baseline.yaml (gabor), configs/<dataset>.yaml (patchcore)")
+    parser.add_argument("--banks-dir", default="outputs/banks")
+    parser.add_argument("--data-root", help="dataset folder (overrides configs/data.yaml)")
+    parser.add_argument("--save-maps", type=int, default=0,
+                        help="save anomaly-map pictures of this many defective images per group")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
     data_cfg = yaml.safe_load(Path(args.data_config).read_text())
     pre_cfg = yaml.safe_load(Path(args.pre_config).read_text())
-    cfg = yaml.safe_load(Path(args.config).read_text())
-    root = Path(data_cfg[f"{args.dataset}_root"])
+    config = args.config or ("configs/baseline.yaml" if args.method == "gabor"
+                             else f"configs/{args.dataset}.yaml")
+    cfg = yaml.safe_load(Path(config).read_text())
+    pre_cfg = {**pre_cfg, **cfg.get("preprocess", {})}
+    root = Path(args.data_root or data_cfg[f"{args.dataset}_root"])
+    resolver = Resolver(root, args.dataset)
     if args.dataset == "mvtec":
         pre_cfg = dict(pre_cfg, background_level=256)   # MVTec has no blank sides to trim
     eval_splits = ["val", "test"] if args.dataset == "aitex" else ["test"]
@@ -88,16 +108,23 @@ def main():
             by_group[s][group_of(args.dataset, rel)].append(rel)
 
     def prepare(rel):
-        return preprocess(load_gray(root / rel), pre_cfg)
+        return preprocess(load_gray(resolver.path(rel)), pre_cfg)
 
     results = {}
     for key in sorted(by_group["fit"]):
-        model = METHODS[args.method](cfg)
-        model.fit(prepare(rel) for rel in by_group["fit"][key])
+        if args.method == "gabor":
+            model = GaborBaseline(cfg)
+            model.fit(prepare(rel) for rel in by_group["fit"][key])
+        else:
+            from src.patchcore import PatchCore
+            bank = Path(args.banks_dir) / args.dataset / key / "bank.pt"
+            if not bank.exists():
+                raise SystemExit(f"{bank} not found. Run train.py first.")
+            model = PatchCore.load(bank, cfg)
         results[key] = {}
         for split in eval_splits:
             labels, scores, px_y, px_s = [], [], [], []
-            n_missing, times = 0, []
+            n_missing, times, saved_maps = 0, [], 0
             for rel in by_group[split].get(key, []):
                 t0 = time.perf_counter()
                 img, valid = prepare(rel)
@@ -106,6 +133,10 @@ def main():
                 bad = is_defective(args.dataset, rel)
                 labels.append(bad)
                 scores.append(float(amap[valid].max()))
+                if bad and saved_maps < args.save_maps:
+                    save_map_picture(img, amap, valid, Path(rel).stem,
+                                     Path("outputs/maps") / f"{args.method}_{args.dataset}" / f"{key}_{split}")
+                    saved_maps += 1
 
                 gt = np.zeros(amap.shape, np.uint8)
                 if bad:
@@ -152,6 +183,8 @@ def main():
               f"pixel {summary[split]['pixel_auroc']:.3f} "
               f"({summary[split]['groups_used']} groups with both classes)")
 
+    if resolver.fallback:
+        print(f"note: {resolver.fallback} files were found by file name (folder layout differs)")
     out = Path(args.out or f"outputs/{args.method}_{args.dataset}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"results": results, "summary": summary}, indent=2))
