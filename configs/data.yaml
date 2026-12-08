@@ -1,0 +1,6 @@
+seed: 42
+aitex_root: data/aitex
+mvtec_root: data/mvtec
+split_dir: splits
+aitex_fit_ratio: 0.60   # defect-free images used for fitting
+aitex_val_ratio: 0.30   # of the remaining images; the rest is test
