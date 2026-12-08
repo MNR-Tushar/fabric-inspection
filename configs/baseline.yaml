@@ -1,0 +1,9 @@
+seed: 42
+gabor:
+  wavelengths: [4, 8, 16]    # Gabor wavelengths in px (small to large texture)
+  n_orient: 4                # 0, 45, 90, 135 degrees
+  fit_pixels_per_image: 20000  # pixels sampled from each fit image
+  cov_shrinkage: 0.001       # keeps the covariance matrix invertible
+  score_sigma: 8             # blur of the final anomaly map
+eval:
+  pixel_downscale: 4         # pixel AUROC is computed on maps shrunk by this factor

@@ -1,0 +1,8 @@
+median_ksize: 3          # denoising window (odd number)
+background_sigma: 32     # blur size used to estimate uneven lighting
+clahe_clip: 2.0
+clahe_grid: 8            # CLAHE cell is about (image height / grid) pixels
+tile_size: 256
+tile_stride: 192         # 64 px overlap between neighbouring tiles
+background_level: 250    # pixels at or above this are treated as "no fabric"
+edge_margin: 64          # px ignored next to a trimmed (no fabric) side
