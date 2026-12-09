@@ -4,7 +4,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-import cv2
+import torch
 import yaml
 
 from evaluate import group_of, load_gray, read_split
@@ -23,6 +23,8 @@ def main():
     parser.add_argument("--data-root", help="dataset folder (overrides configs/data.yaml)")
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--pre-config", default="configs/preprocess.yaml")
+    parser.add_argument("--backbone-from", help="bank.pt whose saved ResNet weights are reused "
+                                                "(no internet needed, same backbone only)")
     parser.add_argument("--out-dir", default="outputs/banks")
     args = parser.parse_args()
 
@@ -49,7 +51,12 @@ def main():
         files = sorted(groups[key])[:args.num_good] if args.num_good else sorted(groups[key])
         print(f"[{dataset} {key}] fitting on {len(files)} good images")
         start = time.time()
-        model = PatchCore(cfg)
+        if args.backbone_from:
+            model = PatchCore(cfg, pretrained=False)
+            model.net.load_state_dict(torch.load(args.backbone_from, map_location="cpu",
+                                                 weights_only=True)["backbone"])
+        else:
+            model = PatchCore(cfg)
         images = (preprocess(load_gray(resolver.path(rel)), pre_cfg) for rel in files)
         model.fit(images)
         out = Path(args.out_dir) / dataset / key

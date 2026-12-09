@@ -1,0 +1,16 @@
+dataset: aitex
+backbone: wide_resnet50_2
+layers: [layer2, layer3]
+pool_kernel: 3              # local neighbourhood averaging of features
+feature_dim: 384            # 512 + 1024 channels reduced to 384
+coreset_ratio: 0.05         # tune in 0.01 - 0.10 on validation data
+coreset_proj_dim: 128
+tiling: true                # tile_size / tile_stride come from preprocess.yaml
+tile_size: 256
+tile_stride: 192
+score_sigma: 4
+batch_size: 16
+device: auto
+seed: 42
+preprocess: {use_clahe: true}   # overrides preprocess.yaml (CLAHE on/off ablation)
+eval: {pixel_downscale: 4}

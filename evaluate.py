@@ -58,6 +58,28 @@ def load_gray(path):
     return img
 
 
+def load_gt(dataset, root, rel, aitex_masks, shape, bad):
+    """Ground-truth mask (uint8). All zeros for a good image, None if the mask file is missing."""
+    if not bad:
+        return np.zeros(shape, np.uint8)
+    path = find_gt(dataset, root, rel, aitex_masks)
+    if path is None:
+        return None
+    gt = load_gray(path)
+    if gt.shape != shape:
+        gt = cv2.resize(gt, shape[::-1], interpolation=cv2.INTER_NEAREST)
+    return gt
+
+
+def pixel_samples(amap, gt, valid, scale):
+    """Shrink map, mask and valid area by `scale`; return (labels, scores) of valid pixels."""
+    small = (amap.shape[1] // scale, amap.shape[0] // scale)
+    s_small = cv2.resize(amap, small, interpolation=cv2.INTER_AREA)
+    g_small = cv2.resize((gt > 0).astype(np.uint8), small, interpolation=cv2.INTER_AREA) > 0
+    v_small = cv2.resize(valid.astype(np.uint8), small, interpolation=cv2.INTER_NEAREST) > 0
+    return g_small[v_small], s_small[v_small]
+
+
 def save_map_picture(img, amap, valid, stem, out_dir):
     """Preprocessed image on top, anomaly map overlay below (scaled to this image)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -107,6 +129,11 @@ def main():
         for rel in lst:
             by_group[s][group_of(args.dataset, rel)].append(rel)
 
+    for split in eval_splits:
+        for key in sorted(set(by_group[split]) - set(by_group["fit"])):
+            print(f"NOTE: {args.dataset} {key} {split}: {len(by_group[split][key])} images skipped "
+                  f"(no defect-free image to fit on)")
+
     def prepare(rel):
         return preprocess(load_gray(resolver.path(rel)), pre_cfg)
 
@@ -124,7 +151,7 @@ def main():
         results[key] = {}
         for split in eval_splits:
             labels, scores, px_y, px_s = [], [], [], []
-            n_missing, times, saved_maps = 0, [], 0
+            n_missing, times, saved_maps, missing_names = 0, [], 0, []
             for rel in by_group[split].get(key, []):
                 t0 = time.perf_counter()
                 img, valid = prepare(rel)
@@ -138,23 +165,14 @@ def main():
                                      Path("outputs/maps") / f"{args.method}_{args.dataset}" / f"{key}_{split}")
                     saved_maps += 1
 
-                gt = np.zeros(amap.shape, np.uint8)
-                if bad:
-                    gt_path = find_gt(args.dataset, root, rel, aitex_masks)
-                    if gt_path is None:
-                        n_missing += 1
-                        continue
-                    gt = load_gray(gt_path)
-                    if gt.shape != amap.shape:
-                        gt = cv2.resize(gt, amap.shape[::-1], interpolation=cv2.INTER_NEAREST)
-                small = (amap.shape[1] // scale, amap.shape[0] // scale)
-                s_small = cv2.resize(amap, small, interpolation=cv2.INTER_AREA)
-                g_small = cv2.resize((gt > 0).astype(np.uint8), small,
-                                     interpolation=cv2.INTER_AREA) > 0
-                v_small = cv2.resize(valid.astype(np.uint8), small,
-                                     interpolation=cv2.INTER_NEAREST) > 0
-                px_y.append(g_small[v_small])
-                px_s.append(s_small[v_small])
+                gt = load_gt(args.dataset, root, rel, aitex_masks, amap.shape, bad)
+                if gt is None:
+                    n_missing += 1
+                    missing_names.append(Path(rel).name)
+                    continue
+                y, sc = pixel_samples(amap, gt, valid, scale)
+                px_y.append(y)
+                px_s.append(sc)
             res = {"n_good": int(labels.count(False)), "n_defective": int(sum(labels)),
                    "image_auroc": auroc(labels, scores),
                    "pixel_auroc": auroc(np.concatenate(px_y), np.concatenate(px_s))
@@ -163,7 +181,8 @@ def main():
                    "masks_missing": n_missing}
             results[key][split] = res
             if n_missing:
-                print(f"WARNING: {key} {split}: {n_missing} defective images have no mask")
+                print(f"WARNING: {key} {split}: {n_missing} defective images have no mask: "
+                      f"{', '.join(missing_names)}")
 
     # ---- table ----
     print(f"\nmethod={args.method} dataset={args.dataset}")

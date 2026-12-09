@@ -1,0 +1,180 @@
+"""Run the full inspection pipeline on the AITEX test split: decision, mask, length, latency."""
+import argparse
+import csv
+import json
+import platform
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+
+from evaluate import group_of, is_defective, load_gray, load_gt, read_split
+from src.data import Resolver
+from src.patchcore import PatchCore
+from src.pipeline import Inspector
+from src.postprocess import make_mask
+
+
+def longest_gt_length(gt):
+    _, comps = make_mask(gt.astype(np.float32), np.ones(gt.shape, bool), 0.5, 1, 1)
+    return comps[0]["length_px"] if comps else 0.0
+
+
+def ratio(a, b):
+    return float(a / b) if b else float("nan")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--split", default="test", choices=["val", "test"])
+    parser.add_argument("--config", default="configs/aitex.yaml")
+    parser.add_argument("--data-config", default="configs/data.yaml")
+    parser.add_argument("--pre-config", default="configs/preprocess.yaml")
+    parser.add_argument("--grading", default="configs/grading.yaml")
+    parser.add_argument("--banks-dir", default="outputs/banks")
+    parser.add_argument("--thresholds", default="outputs/thresholds_aitex.json")
+    parser.add_argument("--data-root")
+    parser.add_argument("--device", default=None, help="cpu or cuda (default: from config)")
+    parser.add_argument("--max-images", type=int, help="quick run on the first N images")
+    parser.add_argument("--out-dir", default="outputs")
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(Path(args.config).read_text())
+    if args.device:
+        cfg["device"] = args.device
+    data_cfg = yaml.safe_load(Path(args.data_config).read_text())
+    pre_cfg = {**yaml.safe_load(Path(args.pre_config).read_text()), **cfg.get("preprocess", {})}
+    grade_cfg = yaml.safe_load(Path(args.grading).read_text())
+    thresholds = json.loads(Path(args.thresholds).read_text())
+    root = Path(args.data_root or data_cfg["aitex_root"])
+    resolver = Resolver(root, "aitex")
+    masks = {p.name[:-len("_mask.png")]: p for p in root.rglob("*_mask.png")}
+
+    files = read_split(data_cfg["split_dir"], "aitex", args.split)
+    if args.max_images:
+        files = files[:args.max_images]
+    groups = {}
+    for rel in files:
+        groups.setdefault(group_of("aitex", rel), []).append(rel)
+
+    rows, latencies, warmed = [], [], False
+    for key, rels in sorted(groups.items()):
+        bank = Path(args.banks_dir) / "aitex" / key / "bank.pt"
+        if key not in thresholds or not bank.exists():
+            print(f"NOTE: fabric {key}: {len(rels)} {args.split} images skipped "
+                  f"(no defect-free image to fit a memory bank on)")
+            groups[key] = []
+            continue
+        th = thresholds[key]
+        model = PatchCore.load(bank, cfg)
+        insp = Inspector(model, pre_cfg, grade_cfg, th["image_threshold"], th["pixel_threshold"],
+                         th.get("mask_peak_fraction", 0.0), th.get("mask_baseline_k", 0.0))
+        for rel in rels:
+            img = load_gray(resolver.path(rel))
+            if not warmed:                         # first call is slow (allocation), not timed
+                insp.run(img)
+                warmed = True
+            res, mask = insp.run(img)
+            latencies.append(res["latency_ms"])
+            bad = is_defective("aitex", rel)
+            row = {"image": Path(rel).name, "fabric": key, "defective": bad,
+                   "decision": res["decision"], "score": res["image_score"],
+                   "threshold": res["image_threshold"], "map_median": res["map_median"], "n_defects": len(res["defects"]),
+                   "total_points": res["total_points"], "latency_ms": res["latency_ms"],
+                   "dice": None, "iou": None, "localized": None,
+                   "len_pred_mm": None, "len_gt_mm": None}
+            gt = load_gt("aitex", root, rel, masks, img.shape, bad)
+            if bad and gt is not None:
+                pred, g = mask > 0, gt > 0
+                inter = (pred & g).sum()
+                row.update(dice=float(2 * inter / max(pred.sum() + g.sum(), 1)),
+                           iou=float(inter / max((pred | g).sum(), 1)),
+                           localized=bool(inter > 0))
+                mm = grade_cfg.get("mm_per_px")
+                if mm:
+                    row["len_gt_mm"] = round(longest_gt_length(g) * mm, 1)
+                    row["len_pred_mm"] = res["defects"][0]["length_mm"] if res["defects"] else 0.0
+            elif bad:
+                print(f"WARNING: no mask for {Path(rel).name}")
+            rows.append(row)
+        print(f"fabric {key}: {len(rels)} images done")
+
+    # ---- decision table ----
+    def counts(sub):
+        tp = sum(r["defective"] and r["decision"] == "reject" for r in sub)
+        fn = sum(r["defective"] and r["decision"] == "accept" for r in sub)
+        fp = sum((not r["defective"]) and r["decision"] == "reject" for r in sub)
+        tn = sum((not r["defective"]) and r["decision"] == "accept" for r in sub)
+        prec, rec = ratio(tp, tp + fp), ratio(tp, tp + fn)
+        f1 = ratio(2 * tp, 2 * tp + fp + fn)
+        return {"tp": tp, "fn": fn, "fp": fp, "tn": tn, "precision": prec, "recall": rec,
+                "f1": f1, "accuracy": ratio(tp + tn, len(sub))}
+
+    print(f"\nsplit={args.split}   decision = final accept/reject of the pipeline")
+    print(f"{'fabric':7} {'TP':>3} {'FN':>3} {'FP':>3} {'TN':>3} {'prec':>6} {'recall':>6} {'F1':>6}")
+    per_fabric = {}
+    done = [k for k in sorted(groups) if groups[k]]
+    for key in done:
+        c = per_fabric[key] = counts([r for r in rows if r["fabric"] == key])
+        print(f"{key:7} {c['tp']:3d} {c['fn']:3d} {c['fp']:3d} {c['tn']:3d} "
+              f"{c['precision']:6.2f} {c['recall']:6.2f} {c['f1']:6.2f}")
+    total = counts(rows)
+    print(f"{'ALL':7} {total['tp']:3d} {total['fn']:3d} {total['fp']:3d} {total['tn']:3d} "
+          f"{total['precision']:6.2f} {total['recall']:6.2f} {total['f1']:6.2f}   "
+          f"accuracy {total['accuracy']:.3f}")
+
+    # ---- baseline level of the anomaly map: good vs defective images ----
+    print("\nmedian anomaly score over the fabric (good / defective images; a big gap means the "
+          "whole image looks different, not just the defect)")
+    for key in done:
+        g = [r["map_median"] for r in rows if r["fabric"] == key and not r["defective"]]
+        d = [r["map_median"] for r in rows if r["fabric"] == key and r["defective"]]
+        if g and d:
+            print(f"  fabric {key}: good {np.mean(g):.2f}   defective {np.mean(d):.2f}")
+
+    # ---- mask and length ----
+    seg = [r for r in rows if r["dice"] is not None]
+    summary = {"decision": total, "per_fabric": per_fabric}
+    if seg:
+        summary["mask"] = {"n": len(seg), "mean_dice": float(np.mean([r["dice"] for r in seg])),
+                           "mean_iou": float(np.mean([r["iou"] for r in seg])),
+                           "localized_rate": float(np.mean([r["localized"] for r in seg]))}
+        print(f"\nmask on {len(seg)} defective images: Dice {summary['mask']['mean_dice']:.3f}, "
+              f"IoU {summary['mask']['mean_iou']:.3f}, "
+              f"defect located (mask touches ground truth) in {summary['mask']['localized_rate']:.0%}")
+        err = [abs(r["len_pred_mm"] - r["len_gt_mm"]) for r in seg
+               if r["len_pred_mm"] is not None and r["localized"]]
+        if err:
+            summary["length_error_mm"] = {"n": len(err), "median": float(np.median(err)),
+                                          "mean": float(np.mean(err))}
+            print(f"longest-defect length error (located defects only, n={len(err)}): "
+                  f"median {np.median(err):.1f} mm, mean {np.mean(err):.1f} mm")
+
+    # ---- latency ----
+    lat = np.array(latencies, float)
+    summary["latency_ms"] = {"mean": float(lat.mean()), "median": float(np.median(lat)),
+                             "p95": float(np.percentile(lat, 95)), "max": float(lat.max()),
+                             "device": model.device, "cpu": platform.processor(),
+                             "torch_threads": torch.get_num_threads()}
+    print(f"\nlatency per image ({model.device}, {torch.get_num_threads()} threads, "
+          f"preprocess + score + mask + grading): mean {lat.mean():.0f} ms, "
+          f"median {np.median(lat):.0f} ms, p95 {np.percentile(lat, 95):.0f} ms")
+
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"pipeline_{args.split}.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=2))
+    fails = ([dict(r, why="missed defect") for r in rows if r["defective"] and r["decision"] == "accept"] +
+             [dict(r, why="false alarm") for r in rows if not r["defective"] and r["decision"] == "reject"] +
+             [dict(r, why="poor mask") for r in seg if r["localized"] and r["dice"] < 0.2])
+    with open(out / f"failures_{args.split}.csv", "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["why"] + list(rows[0]))
+        writer.writeheader()
+        writer.writerows(fails)
+    print(f"saved {out / ('pipeline_' + args.split + '.json')} and failures_{args.split}.csv "
+          f"({len(fails)} failure rows, pick the 10 failure cases from here)")
+
+
+if __name__ == "__main__":
+    main()

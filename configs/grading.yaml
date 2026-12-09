@@ -1,0 +1,7 @@
+# --- Check the values marked (brief) against the project brief ---
+mm_per_px: 0.25            # AITEX: 4 px per mm (AITEX paper). 4096 px = about 1024 mm
+min_area_px: 100           # smaller regions are dropped as noise
+close_kernel: 5            # closes small gaps inside one defect
+# [upper length limit in mm, points]. Standard 4-point system: 3 / 6 / 9 inch  (brief)
+point_table_mm: [[76.2, 1], [152.4, 2], [228.6, 3], [1000000, 4]]
+reject_points: 1           # reject when total points >= this  (brief)
