@@ -36,13 +36,17 @@ def greedy_coreset(x, n, proj_dim=128, seed=0):
         return torch.arange(total)
     gen = torch.Generator().manual_seed(seed)
     proj = (torch.randn(x.shape[1], proj_dim, generator=gen) / proj_dim ** 0.5).to(x.device)
-    z = x @ proj
+    z = (x @ proj).contiguous()
+    z_sq = (z * z).sum(1)
     chosen = torch.empty(n, dtype=torch.long, device=x.device)
-    chosen[0] = int(torch.randint(total, (1,), generator=gen))
-    nearest = ((z - z[chosen[0]]) ** 2).sum(1)
+    c0 = int(torch.randint(total, (1,), generator=gen))
+    chosen[0] = c0
+    nearest = z_sq + z_sq[c0] - 2.0 * (z @ z[c0])
     for k in range(1, n):
-        chosen[k] = torch.argmax(nearest)
-        nearest = torch.minimum(nearest, ((z - z[chosen[k]]) ** 2).sum(1))
+        c = int(torch.argmax(nearest))
+        chosen[k] = c
+        d2 = z_sq + z_sq[c] - 2.0 * (z @ z[c])
+        nearest = torch.minimum(nearest, d2)
     return chosen.cpu()
 
 

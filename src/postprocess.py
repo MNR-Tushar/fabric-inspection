@@ -26,10 +26,12 @@ def make_mask(amap, valid, threshold, close_kernel, min_area):
         sub = labels[y:y + h, x:x + w] == i
         ys, xs = np.nonzero(sub)
         kept[y:y + h, x:x + w][sub] = 1
+        comp_score = round(float(amap[y:y + h, x:x + w][sub].max()), 4)
         comps.append({"bbox": [x, y, w, h],
                       "center": [round(float(centers[i][0]), 1), round(float(centers[i][1]), 1)],
                       "area_px": area,
                       "length_px": round(feret_length(np.column_stack([xs + x, ys + y])), 1),
-                      "score_max": round(float(amap[y:y + h, x:x + w][sub].max()), 4)})
+                      "score": comp_score,
+                      "score_max": comp_score})
     comps.sort(key=lambda c: -c["length_px"])
     return kept, comps

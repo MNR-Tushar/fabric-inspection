@@ -14,7 +14,7 @@ from src.postprocess import make_mask
 from src.service import InspectionService
 from evaluate import read_split
 
-MIN_AREAS = [0, 25, 50, 100, 200, 400]
+MIN_AREAS = [0, 9, 25, 50, 100, 200, 400]
 REJECT_POINTS = [1, 2, 3, 4]
 
 

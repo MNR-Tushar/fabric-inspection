@@ -1,9 +1,9 @@
 dataset: mvtec
-backbone: resnet18
+backbone: wide_resnet50_2
 layers: [layer2, layer3]
 pool_kernel: 3
-feature_dim: null
-coreset_ratio: 0.05
+feature_dim: 384
+coreset_ratio: 0.02
 coreset_proj_dim: 128
 tiling: false               # whole image resized to a square
 resize: 256
@@ -11,5 +11,5 @@ score_sigma: 4
 batch_size: 16
 device: auto
 seed: 42
-preprocess: {use_clahe: true}
+preprocess: {use_clahe: false}
 eval: {pixel_downscale: 4}
