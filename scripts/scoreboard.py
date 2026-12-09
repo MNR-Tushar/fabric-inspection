@@ -51,10 +51,22 @@ def main():
         lines.append(f"| A4 length error | within 10% of ground truth | "
                      f"median error {np.median(rel):.0%}, {np.mean(rel <= 0.10):.0%} of {len(seen)} "
                      f"detected defects within 10% | {mark(np.median(rel) <= 0.10)} |")
+    breakdown = []
+    if seen:
+        gt = np.array([r["len_gt_mm"] for r in seen])
+        for name, lo, hi in (("under 5 mm", 0, 5), ("5-20 mm", 5, 20), ("20-100 mm", 20, 100),
+                             ("over 100 mm", 100, 1e9)):
+            pick = (gt >= lo) & (gt < hi)
+            if pick.any():
+                breakdown.append(f"| {name} | {int(pick.sum())} | {np.median(rel[pick]):.0%} | "
+                                 f"{np.mean(rel[pick] <= 0.10):.0%} |")
     lat = summary["latency_ms"]
     lines.append(f"| A5 latency | <= 2 s per image on laptop CPU | mean {lat['mean']/1000:.2f} s, "
                  f"p95 {lat['p95']/1000:.2f} s ({lat.get('n_runs', len(rows))} runs, "
                  f"{lat['device']}, {lat.get('torch_threads')} threads) | {mark(lat['mean'] <= 2000)} |")
+    if breakdown:
+        lines += ["", "A4 by ground-truth length of the longest defect:", "",
+                  "| GT length | n | median relative error | within 10% |", "|---|---|---|---|"] + breakdown
     lines += ["", "A4 uses the longest predicted defect against the longest ground-truth defect, "
               "for images that were flagged and whose mask touches the ground truth; PASS means "
               "the median relative error is at most 10%. State this definition in the report.",

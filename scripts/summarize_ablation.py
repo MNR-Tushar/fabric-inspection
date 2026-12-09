@@ -6,7 +6,9 @@ from pathlib import Path
 RUNS = [("Gabor baseline", "outputs/gabor_aitex.json"),
         ("PatchCore ResNet18 + CLAHE (main)", "outputs/patchcore_aitex.json"),
         ("PatchCore ResNet18, no CLAHE", "outputs/ablation/noclahe_aitex.json"),
-        ("PatchCore WideResNet50 + CLAHE", "outputs/ablation/wrn50_aitex.json")]
+        ("PatchCore WideResNet50 + CLAHE", "outputs/ablation/wrn50_aitex.json"),
+        ("PatchCore ResNet18, coreset 2%", "outputs/ablation/coreset02_aitex.json"),
+        ("PatchCore ResNet18, coreset 1%", "outputs/ablation/coreset01_aitex.json")]
 
 
 def fmt(x):

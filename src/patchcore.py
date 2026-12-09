@@ -121,8 +121,16 @@ class PatchCore:
     # ---- score ----
     @torch.no_grad()
     def patch_scores(self, feats):
+        """Distance of every patch to its nearest memory-bank vector (exact, faster than cdist)."""
+        if getattr(self, "_bank_ref", None) is not self.bank:      # cache once per bank
+            self._bank_ref = self.bank
+            self._bank_t = self.bank.T.contiguous()
+            self._bank_sq = (self.bank * self.bank).sum(1)
         flat = feats.reshape(-1, feats.shape[-1])
-        out = [torch.cdist(c, self.bank).min(dim=1).values for c in flat.split(2048)]
+        out = []
+        for chunk in flat.split(512):               # small chunks stay in the CPU cache
+            d2 = torch.addmm(self._bank_sq, chunk, self._bank_t, alpha=-2)   # |b|^2 - 2 c.b
+            out.append((d2.min(dim=1).values + (chunk * chunk).sum(1)).clamp_min(0).sqrt())
         return torch.cat(out).reshape(feats.shape[:-1])
 
     def score_map(self, img, valid, timings=None):
