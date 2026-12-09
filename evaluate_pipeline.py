@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import os
 import platform
 import time
 from pathlib import Path
@@ -11,9 +12,11 @@ import torch
 import yaml
 
 from evaluate import group_of, is_defective, load_gray, load_gt, read_split
+from src.baseline import GaborBaseline
 from src.data import Resolver
 from src.patchcore import PatchCore
 from src.pipeline import Inspector
+from src.preprocess import preprocess
 from src.postprocess import make_mask
 
 
@@ -29,19 +32,23 @@ def ratio(a, b):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--split", default="test", choices=["val", "test"])
-    parser.add_argument("--config", default="configs/aitex.yaml")
+    parser.add_argument("--method", default="patchcore", choices=["patchcore", "gabor"])
+    parser.add_argument("--config", default=None)
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--pre-config", default="configs/preprocess.yaml")
     parser.add_argument("--grading", default="configs/grading.yaml")
     parser.add_argument("--banks-dir", default="outputs/banks")
-    parser.add_argument("--thresholds", default="outputs/thresholds_aitex.json")
+    parser.add_argument("--thresholds", default=None)
     parser.add_argument("--data-root")
     parser.add_argument("--device", default=None, help="cpu or cuda (default: from config)")
     parser.add_argument("--max-images", type=int, help="quick run on the first N images")
     parser.add_argument("--out-dir", default="outputs")
     args = parser.parse_args()
 
-    cfg = yaml.safe_load(Path(args.config).read_text())
+    suffix = "" if args.method == "patchcore" else "_gabor"
+    args.thresholds = args.thresholds or f"outputs/thresholds_aitex{suffix}.json"
+    cfg = yaml.safe_load(Path(args.config or ("configs/aitex.yaml" if args.method == "patchcore"
+                                              else "configs/baseline.yaml")).read_text())
     if args.device:
         cfg["device"] = args.device
     data_cfg = yaml.safe_load(Path(args.data_config).read_text())
@@ -55,20 +62,27 @@ def main():
     files = read_split(data_cfg["split_dir"], "aitex", args.split)
     if args.max_images:
         files = files[:args.max_images]
-    groups = {}
+    groups, fit_groups = {}, {}
     for rel in files:
         groups.setdefault(group_of("aitex", rel), []).append(rel)
+    for rel in read_split(data_cfg["split_dir"], "aitex", "fit"):
+        fit_groups.setdefault(group_of("aitex", rel), []).append(rel)
 
     rows, latencies, warmed = [], [], False
     for key, rels in sorted(groups.items()):
         bank = Path(args.banks_dir) / "aitex" / key / "bank.pt"
-        if key not in thresholds or not bank.exists():
+        has_model = bank.exists() if args.method == "patchcore" else key in fit_groups
+        if key not in thresholds or not has_model:
             print(f"NOTE: fabric {key}: {len(rels)} {args.split} images skipped "
-                  f"(no defect-free image to fit a memory bank on)")
+                  f"(no defect-free image to fit a model on)")
             groups[key] = []
             continue
         th = thresholds[key]
-        model = PatchCore.load(bank, cfg)
+        if args.method == "patchcore":
+            model = PatchCore.load(bank, cfg)
+        else:
+            model = GaborBaseline(cfg)
+            model.fit(preprocess(load_gray(resolver.path(r)), pre_cfg) for r in fit_groups[key])
         insp = Inspector(model, pre_cfg, grade_cfg, th["image_threshold"], th["pixel_threshold"],
                          th.get("mask_peak_fraction", 0.0), th.get("mask_baseline_k", 0.0))
         for rel in rels:
@@ -137,42 +151,54 @@ def main():
     # ---- mask and length ----
     seg = [r for r in rows if r["dice"] is not None]
     summary = {"decision": total, "per_fabric": per_fabric}
-    if seg:
-        summary["mask"] = {"n": len(seg), "mean_dice": float(np.mean([r["dice"] for r in seg])),
-                           "mean_iou": float(np.mean([r["iou"] for r in seg])),
-                           "localized_rate": float(np.mean([r["localized"] for r in seg]))}
-        print(f"\nmask on {len(seg)} defective images: Dice {summary['mask']['mean_dice']:.3f}, "
-              f"IoU {summary['mask']['mean_iou']:.3f}, "
-              f"defect located (mask touches ground truth) in {summary['mask']['localized_rate']:.0%}")
-        err = [abs(r["len_pred_mm"] - r["len_gt_mm"]) for r in seg
-               if r["len_pred_mm"] is not None and r["localized"]]
+
+    def mask_report(label, sub, key):
+        if not sub:
+            return
+        located = [r for r in sub if r["localized"]]
+        err = [abs(r["len_pred_mm"] - r["len_gt_mm"]) for r in located if r["len_pred_mm"] is not None]
+        summary[key] = {"n": len(sub), "mean_dice": float(np.mean([r["dice"] for r in sub])),
+                        "mean_iou": float(np.mean([r["iou"] for r in sub])),
+                        "localized_rate": len(located) / len(sub),
+                        "length_error_mm_median": float(np.median(err)) if err else None,
+                        "length_error_mm_mean": float(np.mean(err)) if err else None,
+                        "length_error_n": len(err)}
+        m = summary[key]
+        text = (f"\nmask, {label} ({m['n']} images): Dice {m['mean_dice']:.3f}, IoU {m['mean_iou']:.3f}, "
+                f"mask touches the ground truth in {m['localized_rate']:.0%}")
         if err:
-            summary["length_error_mm"] = {"n": len(err), "median": float(np.median(err)),
-                                          "mean": float(np.mean(err))}
-            print(f"longest-defect length error (located defects only, n={len(err)}): "
-                  f"median {np.median(err):.1f} mm, mean {np.mean(err):.1f} mm")
+            text += (f"\n  longest-defect length error on the {len(err)} located ones: "
+                     f"median {m['length_error_mm_median']:.1f} mm, mean {m['length_error_mm_mean']:.1f} mm")
+        print(text)
+
+    mask_report("all defective images (a missed defect counts as an empty mask)", seg, "mask")
+    mask_report("only the defective images the pipeline rejected",
+                [r for r in seg if r["decision"] == "reject"], "mask_detected")
 
     # ---- latency ----
     lat = np.array(latencies, float)
     summary["latency_ms"] = {"mean": float(lat.mean()), "median": float(np.median(lat)),
                              "p95": float(np.percentile(lat, 95)), "max": float(lat.max()),
-                             "device": model.device, "cpu": platform.processor(),
-                             "torch_threads": torch.get_num_threads()}
-    print(f"\nlatency per image ({model.device}, {torch.get_num_threads()} threads, "
+                             "device": getattr(model, "device", "cpu"), "cpu": platform.processor(),
+                             "cores": os.cpu_count(), "os": platform.platform(),
+                             "python": platform.python_version(), "torch": torch.__version__,
+                             "torch_threads": torch.get_num_threads(), "n_runs": int(len(lat))}
+    print(f"\nlatency per image over {len(lat)} runs, first image excluded as warm-up "
+          f"({getattr(model, 'device', 'cpu')}, {torch.get_num_threads()} threads, "
           f"preprocess + score + mask + grading): mean {lat.mean():.0f} ms, "
           f"median {np.median(lat):.0f} ms, p95 {np.percentile(lat, 95):.0f} ms")
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"pipeline_{args.split}.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=2))
+    (out / f"pipeline{suffix}_{args.split}.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=2))
     fails = ([dict(r, why="missed defect") for r in rows if r["defective"] and r["decision"] == "accept"] +
              [dict(r, why="false alarm") for r in rows if not r["defective"] and r["decision"] == "reject"] +
              [dict(r, why="poor mask") for r in seg if r["localized"] and r["dice"] < 0.2])
-    with open(out / f"failures_{args.split}.csv", "w", newline="") as fh:
+    with open(out / f"failures{suffix}_{args.split}.csv", "w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=["why"] + list(rows[0]))
         writer.writeheader()
         writer.writerows(fails)
-    print(f"saved {out / ('pipeline_' + args.split + '.json')} and failures_{args.split}.csv "
+    print(f"saved {out / ('pipeline' + suffix + '_' + args.split + '.json')} and failures{suffix}_{args.split}.csv "
           f"({len(fails)} failure rows, pick the 10 failure cases from here)")
 
 

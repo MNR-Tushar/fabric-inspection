@@ -1,4 +1,6 @@
 """PatchCore: memory bank of normal patch features, nearest-neighbour anomaly score."""
+import time
+
 import cv2
 import numpy as np
 import torch
@@ -123,10 +125,23 @@ class PatchCore:
         out = [torch.cdist(c, self.bank).min(dim=1).values for c in flat.split(2048)]
         return torch.cat(out).reshape(feats.shape[:-1])
 
-    def score_map(self, img, valid):
-        """Anomaly map (H, W) of the full image. Zero where valid is False."""
-        tiles, _, pos = self._tiles(img, valid)
-        scores = self.patch_scores(self.embed_batches(tiles))       # (T, h, w)
+    def score_map(self, img, valid, timings=None):
+        """Anomaly map (H, W) of the full image. Zero where valid is False.
+
+        Tiles that contain no fabric at all are skipped (no effect on the valid area).
+        `timings`: optional dict that collects seconds per stage."""
+        clock = time.perf_counter
+        t0 = clock()
+        tiles, vtiles, pos = self._tiles(img, valid)
+        active = [i for i, v in enumerate(vtiles) if v.any()]
+        if not active:
+            return np.zeros(img.shape, np.float32)
+        feats = self.embed_batches([tiles[i] for i in active])
+        t1 = clock()
+        part = self.patch_scores(feats)                             # (active, h, w)
+        t2 = clock()
+        scores = torch.zeros((len(tiles),) + tuple(part.shape[1:]), device=part.device)
+        scores[active] = part
         size = tiles[0].shape
         scores = F.interpolate(scores.unsqueeze(1), size=size, mode="bilinear",
                                align_corners=False).squeeze(1).cpu().numpy()
@@ -136,6 +151,10 @@ class PatchCore:
             amap = stitch(list(scores), pos, img.shape)
         amap = cv2.GaussianBlur(amap.astype(np.float32), (0, 0), self.cfg.get("score_sigma", 4))
         amap[~valid] = 0
+        if timings is not None:
+            for name, sec in (("features", t1 - t0), ("nearest_neighbour", t2 - t1),
+                              ("stitch_blur", clock() - t2)):
+                timings[name] = timings.get(name, 0.0) + sec
         return amap
 
     # ---- save / load ----

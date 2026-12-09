@@ -48,8 +48,9 @@ class InspectionService:
 
     def inspect(self, img, code):
         """img: 2-D uint8. Returns (result dict, mask, overlay in BGR)."""
-        result, mask = self.inspector(code).run(img)
-        return result, mask, draw_overlay(img, mask, result)
+        insp = self.inspector(code)
+        result, mask = insp.run(img)
+        return result, mask, draw_overlay(img, mask, result, insp.last_map)
 
 
 def summary_text(result):

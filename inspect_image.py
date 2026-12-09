@@ -49,7 +49,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(args.image).stem
     (out / f"{stem}.json").write_text(json.dumps(result, indent=2))
-    cv2.imwrite(str(out / f"{stem}.png"), draw_overlay(img, mask, result))
+    cv2.imwrite(str(out / f"{stem}.png"), draw_overlay(img, mask, result, inspector.last_map))
     print(json.dumps(result, indent=2))
     print(f"saved {out / (stem + '.json')} and {out / (stem + '.png')}")
 

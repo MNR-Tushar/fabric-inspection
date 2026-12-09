@@ -30,6 +30,7 @@ class Inspector:
         start = time.perf_counter()
         pre, valid = preprocess(img, self.pre_cfg)
         amap = self.model.score_map(pre, valid)
+        self.last_map = amap                        # for the overlay picture
         score = float(amap[valid].max())
         flagged = score > self.t_img
         mask, comps = np.zeros(img.shape, np.uint8), []
@@ -50,7 +51,8 @@ class Inspector:
         return result, mask
 
 
-def draw_overlay(img, mask, result):
+def draw_overlay(img, mask, result, amap=None):
+    """Top: image with defect contours, boxes and labels. Bottom (if amap is given): heat-map."""
     vis = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(vis, contours, -1, (0, 0, 255), 2)
@@ -63,4 +65,11 @@ def draw_overlay(img, mask, result):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
     cv2.putText(vis, f"{result['decision'].upper()}  score {result['image_score']}",
                 (8, vis.shape[0] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    return vis
+    if amap is None:
+        return vis
+    low, high = result["map_median"], max(result["image_score"], result["map_median"] + 1e-6)
+    heat = cv2.applyColorMap((np.clip((amap - low) / (high - low), 0, 1) * 255).astype(np.uint8),
+                             cv2.COLORMAP_JET)
+    blend = cv2.addWeighted(cv2.cvtColor(img, cv2.COLOR_GRAY2BGR), 0.4, heat, 0.6, 0)
+    cv2.drawContours(blend, contours, -1, (255, 255, 255), 1)
+    return np.vstack([vis, blend])

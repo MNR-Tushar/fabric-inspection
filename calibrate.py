@@ -8,6 +8,7 @@ import yaml
 
 from evaluate import (group_of, is_defective, load_gray, load_gt, pixel_samples,
                       read_split)
+from src.baseline import GaborBaseline
 from src.data import Resolver
 from src.patchcore import PatchCore
 from src.pipeline import map_baseline
@@ -52,7 +53,8 @@ def pick_pixel_threshold(pix_y, pix_s):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="configs/aitex.yaml")
+    parser.add_argument("--method", default="patchcore", choices=["patchcore", "gabor"])
+    parser.add_argument("--config", default=None, help="default: configs/aitex.yaml or configs/baseline.yaml")
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--pre-config", default="configs/preprocess.yaml")
     parser.add_argument("--grading", default="configs/grading.yaml")
@@ -60,10 +62,13 @@ def main():
     parser.add_argument("--data-root")
     parser.add_argument("--margin", type=float, default=1.15,
                         help="used only for a fabric with no defective validation image")
-    parser.add_argument("--out", default="outputs/thresholds_aitex.json")
+    parser.add_argument("--out", default=None, help="default: outputs/thresholds_aitex[_gabor].json")
     args = parser.parse_args()
 
-    cfg = yaml.safe_load(Path(args.config).read_text())
+    suffix = "" if args.method == "patchcore" else "_gabor"
+    args.out = args.out or f"outputs/thresholds_aitex{suffix}.json"
+    cfg = yaml.safe_load(Path(args.config or ("configs/aitex.yaml" if args.method == "patchcore"
+                                              else "configs/baseline.yaml")).read_text())
     data_cfg = yaml.safe_load(Path(args.data_config).read_text())
     pre_cfg = {**yaml.safe_load(Path(args.pre_config).read_text()), **cfg.get("preprocess", {})}
     grade_cfg = yaml.safe_load(Path(args.grading).read_text())
@@ -72,17 +77,26 @@ def main():
     masks = {p.name[:-len("_mask.png")]: p for p in root.rglob("*_mask.png")}
     scale = cfg["eval"]["pixel_downscale"]
 
-    groups = {}
+    groups, fit_groups = {}, {}
     for rel in read_split(data_cfg["split_dir"], "aitex", "val"):
         groups.setdefault(group_of("aitex", rel), []).append(rel)
+    for rel in read_split(data_cfg["split_dir"], "aitex", "fit"):
+        fit_groups.setdefault(group_of("aitex", rel), []).append(rel)
 
     out, dice_all = {}, {(f, k): [] for f in FRACTIONS for k in BASELINE_K}
     for key, files in sorted(groups.items()):
-        bank = Path(args.banks_dir) / "aitex" / key / "bank.pt"
-        if not bank.exists():
-            print(f"fabric {key}: skipped (no memory bank, no defect-free image to fit on)")
-            continue
-        model = PatchCore.load(bank, cfg)
+        if args.method == "patchcore":
+            bank = Path(args.banks_dir) / "aitex" / key / "bank.pt"
+            if not bank.exists():
+                print(f"fabric {key}: skipped (no memory bank, no defect-free image to fit on)")
+                continue
+            model = PatchCore.load(bank, cfg)
+        else:
+            if key not in fit_groups:
+                print(f"fabric {key}: skipped (no defect-free image to fit on)")
+                continue
+            model = GaborBaseline(cfg)
+            model.fit(preprocess(load_gray(resolver.path(r)), pre_cfg) for r in fit_groups[key])
         labels, scores, px_y, px_s, kept = [], [], [], [], []
         for rel in files:
             img, valid = preprocess(load_gray(resolver.path(rel)), pre_cfg)

@@ -72,7 +72,7 @@ def main():
         if gt_path is not None:
             gt = (load_gray(gt_path) > 0).astype("uint8")
             contours, _ = cv2.findContours(gt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(vis, contours, -1, (0, 255, 0), 2)
+            cv2.drawContours(vis[:img.shape[0]], contours, -1, (0, 255, 0), 2)   # top panel
         pic = out / f"{i:02d}_{why.split()[0]}_{Path(r['image']).stem}.png"
         cv2.imwrite(str(pic), vis)
         dice = f"{r['dice']:.2f}" if r["dice"] is not None else "-"
